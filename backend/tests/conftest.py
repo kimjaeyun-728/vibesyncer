@@ -14,7 +14,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 from sqlalchemy.pool import StaticPool
@@ -28,7 +27,7 @@ from app.core.websocket_manager import manager
 def test_engine():
     url = os.getenv("VIBESYNCER_TEST_POSTGRES_URL")
     if url:
-        target = make_url(url)
+        target = database.resolve_database_url(url)
         if target.get_backend_name() != "postgresql" or target.host not in ("localhost", "127.0.0.1", "::1"):
             pytest.fail("VIBESYNCER_TEST_POSTGRES_URL must point to local PostgreSQL")
         schema = f"test_{uuid4().hex}"
