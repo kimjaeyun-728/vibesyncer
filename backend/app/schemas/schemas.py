@@ -1,13 +1,14 @@
-# [backend/app/schemas/schemas.py] - CONFLICT RESOLUTION FINAL CODE
-
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from datetime import datetime
-from typing import Optional, List
+from typing import Annotated, Optional, List
+
+NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
 
 # --- User Schemas ---
 class UserBase(BaseModel):
     # Description updated for better API docs
-    username: str = Field(..., description="User's nickname", example="VibeMaster")
+    username: str = Field(..., description="User's nickname", examples=["VibeMaster"])
 
 
 class UserCreate(UserBase):
@@ -18,18 +19,17 @@ class UserResponse(UserBase):
     id: int
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Room Schemas ---
 class RoomBase(BaseModel):
-    name: str = Field(..., description="Title of the room", example="K-Pop Party")
+    name: str = Field(..., description="Title of the room", examples=["K-Pop Party"])
 
 
 class RoomCreate(RoomBase):
-    # Now we need host's nickname instead of ID to support "One-Step Creation"
-    host_nickname: str = Field(..., description="Nickname of the host creating the room")
+    name: NonBlank = Field(description="Title of the room", examples=["K-Pop Party"])
+    host_nickname: NonBlank = Field(..., description="Nickname of the host creating the room")
 
 
 class RoomResponse(RoomBase):
@@ -41,8 +41,7 @@ class RoomResponse(RoomBase):
 
     token: str = Field(..., description="JWT Access Token for the host")
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # [New] Response schema for fetching host nickname by room code
@@ -51,14 +50,13 @@ class RoomHostResponse(BaseModel):
     host_nickname: str = Field(..., description="Nickname of the room host")
     host_id: int = Field(..., description="ID of the room host")
     room_name: str = Field(..., description="Name of the room")
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Queue Item Schemas ---
 class QueueCreate(BaseModel):
-    title: str = Field(..., description="Song title", example="Shopper")
-    artist: str = Field(..., description="Artist name", example="IU")
+    title: str = Field(..., description="Song title", examples=["Shopper"])
+    artist: str = Field(..., description="Artist name", examples=["IU"])
     music_url: str = Field(..., description="URL of the music")
     thumbnail_url: Optional[str] = Field(None, description="URL of the album cover")
 
@@ -70,8 +68,7 @@ class QueueResponse(QueueCreate):
     is_played: bool
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Chat Schemas ---
@@ -83,15 +80,14 @@ class ChatResponse(BaseModel):
     message: str = Field(..., description="Chat message content")
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Participant Schemas ---
 class RoomJoin(BaseModel):
     # Join by Room Code + Nickname
     room_code: str = Field(..., description="Room code to join")
-    nickname: str = Field(..., description="User's nickname")
+    nickname: NonBlank = Field(..., description="User's nickname")
 
 
 # [Updated] Update ParticipantResponse to include room details
@@ -108,8 +104,7 @@ class ParticipantResponse(BaseModel):
     nickname: str = Field(..., description="Nickname of the joining user")
 
     token: str = Field(..., description="JWT Access Token for the participant")
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ParticipantInfo(BaseModel):
@@ -117,8 +112,7 @@ class ParticipantInfo(BaseModel):
     nickname: str
     joined_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class RoomDetailsResponse(BaseModel):
@@ -130,7 +124,6 @@ class RoomDetailsResponse(BaseModel):
     host_id: int
     host_nickname: str
 
-    participants: List[ParticipantInfo] = []
+    participants: List[ParticipantInfo] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

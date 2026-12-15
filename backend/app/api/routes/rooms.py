@@ -1,16 +1,17 @@
 # backend/app/api/routes/rooms.py
 
 from typing import List
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import tuple_
+from sqlalchemy.exc import IntegrityError
 from app import database
 from app.models import models
 from app.schemas import schemas
 from app.utils import generate_room_code, process_music_addition
-from app.core.websocket_manager import manager  # Import the manager we moved earlier
-from app.auth import create_access_token
-from app.auth import verify_token
+from app.core.membership import room_member
+from app.core.websocket_manager import manager
+from app.auth import create_access_token, verify_token
 
 # Create Router instance
 router = APIRouter()
@@ -29,8 +30,7 @@ def create_room(room: schemas.RoomCreate, db: Session = Depends(database.get_db)
     # 1. Create Host User
     db_user = models.User(username=room.host_nickname)
     db.add(db_user)
-    db.commit()
-    db.refresh(db_user)
+    db.flush()
 
     # 2. Generate Code
     while True:
@@ -92,7 +92,8 @@ def join_room(join_data: schemas.RoomJoin, db: Session = Depends(database.get_db
     Join an existing room using room_code.
     URL: POST /rooms/join
     """
-    db_room = db.query(models.Room).filter(models.Room.room_code == join_data.room_code).first()
+    # Serialize nickname checks and membership changes per room on PostgreSQL.
+    db_room = db.query(models.Room).filter_by(room_code=join_data.room_code).with_for_update().first()
     if not db_room:
         raise HTTPException(status_code=404, detail="Invalid Room Code")
 
@@ -107,8 +108,7 @@ def join_room(join_data: schemas.RoomJoin, db: Session = Depends(database.get_db
 
     db_user = models.User(username=join_data.nickname)
     db.add(db_user)
-    db.commit()
-    db.refresh(db_user)
+    db.flush()
 
     db_participant = models.RoomParticipant(user_id=db_user.id, room_id=db_room.id)
     db.add(db_participant)
@@ -144,7 +144,7 @@ async def leave_room(room_code: str, token_data: dict = Depends(verify_token), d
     """
     user_id = token_data["user_id"]
 
-    room = db.query(models.Room).filter(models.Room.room_code == room_code).first()
+    room = db.query(models.Room).filter_by(room_code=room_code).with_for_update().first()
     if not room:
         raise HTTPException(status_code=404, detail="Invalid Room Code")
 
@@ -169,6 +169,7 @@ async def leave_room(room_code: str, token_data: dict = Depends(verify_token), d
         db.delete(user)
     db.commit()
 
+    await manager.close_member(room_id, user_id)
     await manager.broadcast_to_room(room_id, {
         "type": "system",
         "message": f"{username} has left the room."
@@ -185,11 +186,11 @@ async def delete_room(room_code: str, token_data: dict = Depends(verify_token), 
     """
     user_id = token_data["user_id"]
 
-    db_room = db.query(models.Room).filter(models.Room.room_code == room_code).first()
+    db_room = db.query(models.Room).filter_by(room_code=room_code).with_for_update().first()
     if not db_room:
         raise HTTPException(status_code=404, detail="Room not found")
 
-    if db_room.host_id != user_id:
+    if token_data["room_id"] != db_room.id or db_room.host_id != user_id:
         raise HTTPException(status_code=403, detail="Only the host can dissolve the room")
 
     room_id = db_room.id
@@ -212,6 +213,7 @@ async def delete_room(room_code: str, token_data: dict = Depends(verify_token), 
 
     db.commit()
 
+    await manager.close_room(room_id)
     return {"message": "Room and all participants deleted successfully"}
 
 
@@ -249,25 +251,34 @@ async def add_to_queue(room_code: str,
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
 
-    if token_data["room_id"] != room.id:
+    if token_data["room_id"] != room.id or not room_member(db, room, real_user_id):
         raise HTTPException(status_code=403, detail="You are not in this room")
 
-    # Use utility function to process music (extract metadata, save to DB)
-    db_item = await process_music_addition(
-        room_id=room.id,
-        user_id=real_user_id,
-        music_url=item.music_url,
-        db=db,
-        thumbnail_url=item.thumbnail_url,
-        title=item.title,
-        artist=item.artist
-    )
+    room_id = room.id
+    # Release the connection while waiting for the metadata provider.
+    db.close()
+    try:
+        db_item = await process_music_addition(
+            room_id=room_id,
+            user_id=real_user_id,
+            music_url=item.music_url,
+            db=db,
+            thumbnail_url=item.thumbnail_url,
+            title=item.title,
+            artist=item.artist
+        )
+    except IntegrityError:
+        # A member can leave or the host can delete the room during the fetch.
+        room = db.get(models.Room, room_id)
+        if not room or not room_member(db, room, real_user_id):
+            raise HTTPException(status_code=403, detail="Room membership ended")
+        raise
 
     if not db_item:
         raise HTTPException(status_code=400, detail="Platform not supported")
 
     # Broadcast update
-    await manager.broadcast_to_room(room.id, {
+    await manager.broadcast_to_room(room_id, {
         "type": "queue_update",
         "user_id": real_user_id,
         "title": db_item.title,
@@ -297,7 +308,7 @@ async def update_queue_item(
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
 
-    if room.host_id != user_id:
+    if token_data["room_id"] != room.id or room.host_id != user_id:
         raise HTTPException(status_code=403, detail="Only the host can control the playback/queue.")
 
     db_item = db.query(models.QueueItem) \
@@ -321,7 +332,7 @@ async def update_queue_item(
 
 @router.get("/{room_code}/chats", response_model=List[schemas.ChatResponse])
 def get_room_chats(room_code: str,
-                   limit: int = 50,
+                   limit: int = Query(50, ge=1, le=100),
                    token_data: dict = Depends(verify_token),
                    db: Session = Depends(database.get_db)):
     """
@@ -332,7 +343,7 @@ def get_room_chats(room_code: str,
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
 
-    if token_data["room_id"] != room.id:
+    if token_data["room_id"] != room.id or not room_member(db, room, token_data["user_id"]):
         raise HTTPException(status_code=403, detail="Not authorized to view this chat")
     chats = db.query(
         models.ChatMessage.id,
@@ -343,7 +354,7 @@ def get_room_chats(room_code: str,
         models.User.username
     ).join(models.User, models.ChatMessage.user_id == models.User.id) \
         .filter(models.ChatMessage.room_id == room.id) \
-        .order_by(models.ChatMessage.created_at.desc()) \
+        .order_by(models.ChatMessage.created_at.desc(), models.ChatMessage.id.desc()) \
         .limit(limit) \
         .all()
     return chats[::-1]
@@ -404,17 +415,15 @@ async def play_next_song(
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
 
-    # Check permissions: Only hosts can be controlled (annotated as needed and allowed to all)
-    if room.host_id != user_id:
+    if token_data["room_id"] != room.id or room.host_id != user_id:
         raise HTTPException(status_code=403, detail="Only the host can skip songs.")
-
 
     unplayed_query = db.query(models.QueueItem).filter(
         models.QueueItem.room_id == room.id,
         models.QueueItem.is_played == False
     ).order_by(models.QueueItem.created_at.asc(), models.QueueItem.id.asc())
 
-    unplayed_songs = unplayed_query.all()
+    unplayed_songs = unplayed_query.limit(2).all()
 
     if not unplayed_songs:
         raise HTTPException(status_code=400, detail="No songs in the queue.")
@@ -468,7 +477,7 @@ async def play_prev_song(
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
 
-    if room.host_id != user_id:
+    if token_data["room_id"] != room.id or room.host_id != user_id:
         raise HTTPException(status_code=403, detail="Only the host can control playback.")
 
     last_played_song = db.query(models.QueueItem).filter(
@@ -520,7 +529,7 @@ async def jump_to_song(
     if not room:
         raise HTTPException(status_code=404, detail="Room not found")
 
-    if room.host_id != user_id:
+    if token_data["room_id"] != room.id or room.host_id != user_id:
         raise HTTPException(status_code=403, detail="Only the host can jump to a song.")
 
     target_song = db.query(models.QueueItem).filter(

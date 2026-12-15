@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 import jwt
 from fastapi import HTTPException, status, Depends
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials  # <--- [Change 1] 변경
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
@@ -38,38 +38,31 @@ def create_access_token(data: dict):
     return encoded_jwt
 
 
-# [Change 3] Update dependency to use HTTPBearer
-def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """
-    Verify the JWT token from the request header (Authorization: Bearer <token>)
-    """
-    token = credentials.credentials  # Extract token string from "Bearer <token>"
+def decode_access_token(token: str) -> dict:
+    """Use the same required claims for HTTP and WebSocket clients."""
+    payload = jwt.decode(
+        token, SECRET_KEY, algorithms=[ALGORITHM],
+        options={"require": ["exp", "user_id", "room_id"]},
+    )
+    for field in ("user_id", "room_id"):
+        value = payload[field]
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            value = int(value)
+        if type(value) is not int or value <= 0:
+            raise jwt.InvalidTokenError(f"Invalid {field}")
+        payload[field] = value
+    return payload
 
-    credentials_exception = HTTPException(
+
+def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    try:
+        return decode_access_token(credentials.credentials)
+    except jwt.ExpiredSignatureError:
+        detail = "Token has expired"
+    except (jwt.PyJWTError, TypeError, ValueError, OverflowError):
+        detail = "Could not validate credentials"
+    raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
+        detail=detail,
         headers={"WWW-Authenticate": "Bearer"},
     )
-
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-
-        user_id = int(payload.get("user_id"))
-        room_id = int(payload.get("room_id"))
-
-        if user_id is None or room_id is None:
-            raise credentials_exception
-
-        return payload
-
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token has expired",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    except jwt.PyJWTError:
-        raise credentials_exception
-
-    except (TypeError, ValueError):
-        raise credentials_exception

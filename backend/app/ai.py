@@ -3,7 +3,7 @@
 import os
 import re
 import logging
-import asyncio
+from urllib.parse import quote_plus
 from dotenv import load_dotenv
 from datetime import datetime
 from google import genai
@@ -16,6 +16,16 @@ load_dotenv(override=False)
 
 # 전역 클라이언트는 처음에 비워둡니다 (Lazy Initialization)
 client = None
+GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-3.6-flash"
+
+
+def generation_config(token_limit: int, *, search: bool = False):
+    return types.GenerateContentConfig(
+        max_output_tokens=token_limit,
+        thinking_config=types.ThinkingConfig(thinking_level="MINIMAL") if GEMINI_MODEL == "gemini-3.6-flash" else None,
+        tools=[types.Tool(google_search=types.GoogleSearch())] if search else None,
+    )
+
 
 def get_gemini_client():
     """구글 genai 라이브러리의 환경변수 꼬임 문제를 해결하기 위한 안전한 클라이언트 싱글톤 빌더"""
@@ -23,7 +33,6 @@ def get_gemini_client():
     if client is None:
         gemini_key = os.environ.get("GEMINI_API_KEY")
         if not gemini_key:
-            logger.error("❌ [VibeBot Fatal] GEMINI_API_KEY is not found in system environment.")
             return None
         try:
             # 환경 변수가 확실히 준비된 시점에 명시적으로 주입하여 생성
@@ -70,7 +79,12 @@ def sanitize_ai_response(response: str) -> str:
         response = response[:997] + "..."
     return response.strip()
 
-async def get_ai_dj_response(user_message: str, user_name: str, chat_history: list = [], current_queue: list = []) -> str:
+async def get_ai_dj_response(
+    user_message: str,
+    user_name: str,
+    chat_history: list | None = None,
+    current_queue: list | None = None,
+) -> str:
     clean_message = sanitize_user_input(user_message)
     if not clean_message:
         return "🤖 I didn't catch that. Could you try again?"
@@ -86,7 +100,7 @@ async def get_ai_dj_response(user_message: str, user_name: str, chat_history: li
         history_text = "[Previous Conversation]\n"
         for msg in chat_history:
             sender = msg.get("username", "Unknown")
-            content = msg.get("message", "")
+            content = sanitize_user_input(msg.get("message", ""))
             history_text += f"- {sender}: {content}\n"
 
     queue_text = "No music in queue."
@@ -104,7 +118,7 @@ async def get_ai_dj_response(user_message: str, user_name: str, chat_history: li
         - **Current Queue (Now Playing/Next)**: {queue_text}
         {history_text}
         [User's Input]
-        {user_name}: {user_message}
+        {user_name}: {clean_message}
         [INSTRUCTIONS]
         1. **Intent Analysis**: Determine if the user wants a music recommendation or just chatting.
         2. **Music Recommendation Mode**:
@@ -129,15 +143,9 @@ async def get_ai_dj_response(user_message: str, user_name: str, chat_history: li
 
         # 안전하게 싱글톤 인스턴스로 비동기 쿼리 전송
         response = await ai_client.aio.models.generate_content(
-            model='gemini-2.0-flash',
+            model=GEMINI_MODEL,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.7,
-                top_p=0.95,
-                top_k=40,
-                max_output_tokens=600,
-                tools=[types.Tool(google_search=types.GoogleSearch())]
-            )
+            config=generation_config(600, search=True)
         )
 
         ai_text = response.text.strip()
@@ -149,7 +157,7 @@ async def get_ai_dj_response(user_message: str, user_name: str, chat_history: li
             if real_url:
                 replacement = f"(👉 Listen: {real_url})"
             else:
-                replacement = f"(👉 Search: https://www.youtube.com/results?search_query={search_query.replace(' ', '+')})"
+                replacement = f"(👉 Search: https://www.youtube.com/results?search_query={quote_plus(search_query)})"
             ai_text = ai_text.replace(f"[[SONG: {search_query}]]", replacement)
 
         return ai_text
@@ -166,9 +174,9 @@ async def get_ai_welcome_message(username: str) -> str:
     prompt = f"A new user named '{username}' just joined the room. Generate a short, fun, welcoming message in English (1 sentence, friendly, with emojis)."
     try:
         response = await ai_client.aio.models.generate_content(
-            model='gemini-2.0-flash',
+            model=GEMINI_MODEL,
             contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.8, max_output_tokens=100)
+            config=generation_config(100)
         )
         return response.text.strip()
     except Exception as e:
