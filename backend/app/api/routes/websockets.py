@@ -8,14 +8,18 @@ from datetime import datetime, timedelta
 from cachetools import TTLCache
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import desc
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
 
 # Import dependencies
 from app import database
 from app.models import models
+from app.schemas.schemas import ChatResponse
 from app.ai import get_ai_dj_response, get_ai_welcome_message
 from app.utils import process_music_addition
 from app.core.websocket_manager import manager
-from app.auth import SECRET_KEY, ALGORITHM
+from app.auth import decode_access_token
+from app.core.membership import room_member
 
 # Initialize Router
 router = APIRouter()
@@ -30,6 +34,21 @@ logger = logging.getLogger(__name__)
 user_last_dj_request = TTLCache(maxsize=10000, ttl=3600)
 DJ_COOLDOWN_SECONDS = 10
 BOT_USER_ID = 0
+BOT_NAME = "🤖 VibeBot"
+MAX_CHAT_LENGTH = 100
+
+
+def save_chat(db: Session, room_id: int, user_id: int, username: str, message: str) -> dict:
+    """Snapshot the HTTP chat representation before commit expires the row."""
+    chat = models.ChatMessage(room_id=room_id, user_id=user_id, message=message)
+    db.add(chat)
+    db.flush()
+    event = ChatResponse(
+        id=chat.id, room_id=room_id, user_id=user_id, username=username,
+        message=message, created_at=chat.created_at,
+    ).model_dump(mode="json")
+    db.commit()
+    return {"type": "chat", **event}
 
 
 # ---------------------------------------------------------
@@ -55,25 +74,12 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
         return
 
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("user_id")
-        token_room_id = payload.get("room_id")
-
-        if user_id is None or token_room_id is None:
-            await websocket.close(code=4003, reason="Invalid Token")
-            return
-
-        user_id = int(user_id)
-        token_room_id = int(token_room_id)
-
-    except (jwt.PyJWTError, TypeError, ValueError):
+        payload = decode_access_token(token)
+        user_id = payload["user_id"]
+        token_room_id = payload["room_id"]
+    except (jwt.PyJWTError, TypeError, ValueError, OverflowError):
         await websocket.close(code=4003, reason="Token Verification Failed")
         return
-
-# -----------------------------------------------------
-# 🏠 2. Room Validation & DB Setup
-# -----------------------------------------------------
-# WebSocket does not support Dependency Injection nicely, so we use SessionLocal manually
 
     db = database.SessionLocal()
     room_id = None
@@ -93,25 +99,19 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
             await websocket.close(code=4003, reason="Token is not valid for this room")
             return
 
-        # Extract ID for internal logic
         room_id = room.id
-        host_id = room.host_id  # For permission check
-
-        # -----------------------------------------------------
-        # 🔗 3. Connection & Broadcast
-        # -----------------------------------------------------
-        # 4. Fetch User Info
-        user = db.query(models.User).filter(models.User.id == user_id).first()
-        participant = db.query(models.RoomParticipant).filter_by(
-            room_id=room_id, user_id=user_id
-        ).first()
-        if not user or (user_id != host_id and not participant):
+        host_id = room.host_id
+        user = room_member(db, room, user_id)
+        if not user:
             await websocket.close(code=4003, reason="User is not a room member")
             return
         username = user.username
-        await manager.connect(websocket, room_id)
+        # Session.close() releases the transaction. The session can be reused
+        # for later messages without reserving a connection for an idle socket.
+        db.close()
+        await manager.connect(websocket, room_id, user_id)
 
-        # 5. Broadcast Join
+        # Broadcast Join
         await manager.broadcast_to_room(room_id, {
             "type": "system",
             "message": f"{username} has joined the room."
@@ -119,38 +119,24 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
 
         try:
             welcome_msg = await get_ai_welcome_message(username)
+            if not manager.is_connected(websocket, room_id):
+                return
 
-            ai_chat_entry = models.ChatMessage(
-                room_id=room_id,
-                user_id=BOT_USER_ID,
-                message=f"[VibeBot] {welcome_msg}"
-            )
-            db.add(ai_chat_entry)
-            db.commit()
-
-            await manager.broadcast_to_room(room_id, {
-                "type": "chat",
-                "user_id": BOT_USER_ID,
-                "username": "🤖 VibeBot",
-                "message": welcome_msg,
-                "created_at": datetime.now().isoformat()
-            })
-
-            logger.info(f"AI Welcome message sent to {username} in room {room_id}")
-
+            welcome = save_chat(db, room_id, BOT_USER_ID, BOT_NAME, welcome_msg)
+            await manager.broadcast_to_room(room_id, welcome)
         except Exception as e:
             db.rollback()
             logger.error(f"Failed to send AI welcome message: {e}")
-            pass
-        # ==========================================================
 
         # Regex for URL detection
         url_pattern = re.compile(r'(https?://\S+)')
 
         # Main Loop
         try:
-            while True:
+            while manager.is_connected(websocket, room_id):
                 raw_data = await websocket.receive_text()
+                if not manager.is_connected(websocket, room_id):
+                    break
 
                 try:
                     payload = json.loads(raw_data)
@@ -195,24 +181,11 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
                 if not isinstance(chat_message, str) or not chat_message.strip():
                     continue
 
-                # Save Chat
-                new_chat = models.ChatMessage(
-                    room_id=room_id,
-                    user_id=user_id,
-                    message=chat_message
-                )
-                db.add(new_chat)
-                db.commit()
-                db.refresh(new_chat)
-
-                # Broadcast Chat
-                await manager.broadcast_to_room(room_id, {
-                    "type": "chat",
-                    "user_id": user_id,
-                    "username": username,
-                    "message": chat_message,
-                    "created_at": new_chat.created_at.isoformat()
-                })
+                if len(chat_message) > MAX_CHAT_LENGTH:
+                    await websocket.send_json({"type": "error", "message": "Message too long"})
+                    continue
+                chat = save_chat(db, room_id, user_id, username, chat_message)
+                await manager.broadcast_to_room(room_id, chat)
 
                 # AI Trigger (!dj)
                 if chat_message.lower().startswith("!dj"):
@@ -238,8 +211,8 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
                         # Fetch recent chat context
                         recent_chats_db = db.query(models.ChatMessage, models.User.username) \
                             .join(models.User, models.ChatMessage.user_id == models.User.id) \
-                            .filter(models.ChatMessage.room_id == room_id) \
-                            .order_by(desc(models.ChatMessage.created_at)) \
+                            .filter(models.ChatMessage.room_id == room_id, models.ChatMessage.id < chat["id"]) \
+                            .order_by(desc(models.ChatMessage.created_at), desc(models.ChatMessage.id)) \
                             .limit(5) \
                             .all()
 
@@ -250,44 +223,41 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
                         # Check songs that have not yet been played (is_played=False)
                         queue_db = db.query(models.QueueItem) \
                             .filter(models.QueueItem.room_id == room_id, models.QueueItem.is_played == False) \
-                            .order_by(models.QueueItem.created_at.asc()) \
+                            .order_by(models.QueueItem.created_at.asc(), models.QueueItem.id.asc()) \
                             .limit(5) \
                             .all()
 
                         current_queue_context = [{"title": q.title, "artist": q.artist} for q in queue_db]
+                        db.close()
                         # Get AI Response
                         ai_reply = await get_ai_dj_response(query, username, chat_history, current_queue_context)
 
-                        # Save AI Response
-                        ai_chat_entry = models.ChatMessage(
-                            room_id=room_id,
-                            user_id=BOT_USER_ID,
-                            message=f"[VibeBot] {ai_reply}"
-                        )
-                        db.add(ai_chat_entry)
-                        db.commit()
-
-                        # Broadcast AI Response
-                        await manager.broadcast_to_room(room_id, {
-                            "type": "chat",
-                            "user_id": BOT_USER_ID,
-                            "username": "🤖 VibeBot",
-                            "message": ai_reply,
-                            "created_at": datetime.now().isoformat()
-                        })
+                        if not manager.is_connected(websocket, room_id):
+                            return
+                        reply = save_chat(db, room_id, BOT_USER_ID, BOT_NAME, ai_reply)
+                        await manager.broadcast_to_room(room_id, reply)
 
                 # URL Detection & Auto-Add to Queue
                 found_urls = url_pattern.findall(chat_message)
                 for url in found_urls:
-                    added_item = await process_music_addition(
-                        room_id=room_id,
-                        user_id=user_id,
-                        music_url=url,
-                        db=db,
-                        title=f"Shared by {username}",
-                        artist="Unknown"
-                    )
-                    if added_item:
+                    if not manager.is_connected(websocket, room_id):
+                        return
+                    try:
+                        added_item = await process_music_addition(
+                            room_id=room_id,
+                            user_id=user_id,
+                            music_url=url,
+                            db=db,
+                            title=f"Shared by {username}",
+                            artist="Unknown"
+                        )
+                    except SQLAlchemyError:
+                        if not manager.is_connected(websocket, room_id):
+                            return
+                        logger.exception("Queue insertion failed in room %s", room_id)
+                        await websocket.send_json({"type": "error", "message": "Could not add song"})
+                        continue
+                    if added_item and manager.is_connected(websocket, room_id):
                         await manager.broadcast_to_room(room_id, {
                             "type": "queue_update",
                             "user_id": user_id,
@@ -303,10 +273,11 @@ async def websocket_endpoint(websocket: WebSocket, room_code: str):
                         })
 
         except WebSocketDisconnect:
-            manager.disconnect(websocket, room_id)
+            pass
         except Exception:
             logger.exception("Unhandled WebSocket error in room %s", room_id)
-            await websocket.close(code=1011)
+            if manager.is_connected(websocket, room_id):
+                await websocket.close(code=1011)
 
     finally:
         if room_id is not None:

@@ -8,6 +8,8 @@ from app.database import Base
 # 1. User Table
 class User(Base):
     __tablename__ = "users"
+    # A departed user's token must not match a new guest on SQLite.
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String, index=True)

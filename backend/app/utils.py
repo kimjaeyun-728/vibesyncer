@@ -1,29 +1,23 @@
 # backend/app/utils.py
 
-import logging
-import urllib.request
-import re
-import ssl
-import yt_dlp
-import string
-import random
-import os
-import httpx
-from urllib.parse import urlparse, parse_qs
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-from typing import Optional, Dict, Any
-from sqlalchemy.orm import Session
-from app.models import models
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from dotenv import load_dotenv
+import logging
+import os
+import re
+import secrets
+import string
+from typing import Optional, Dict, Any
+from urllib.parse import urlsplit, parse_qs
 
-# Configure Logging
-logging.basicConfig(level=logging.INFO)
+import httpx
+import yt_dlp
+from sqlalchemy.orm import Session
+
+from app.models import models
+
 logger = logging.getLogger(__name__)
-executor = ThreadPoolExecutor(max_workers=4)
 GOOGLE_API_KEY = os.getenv('GOOGLE_API_KEY')
+
 
 def get_cookie_path():
     local_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'cookies.txt')
@@ -45,57 +39,48 @@ def generate_room_code(length=6) -> str:
     Used for creating unique room codes (e.g., 'A1B2C3').
     """
     characters = string.ascii_uppercase + string.digits
-    return ''.join(random.choice(characters) for i in range(length))
+    return ''.join(secrets.choice(characters) for _ in range(length))
 
 
-# ---------------------------------------------------------
-# 2. Existing Utility: Platform Detection
-# ---------------------------------------------------------
-def detect_platform(url: str):
-    """
-    Detect the platform from the URL string.
-    """
-    # [Debug] Print the URL being checked
-    logger.debug(f" Checking URL: {url}")
+PLATFORM_HOSTS = {
+    "Youtube": {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+                "youtu.be", "www.youtu.be"},
+    "Soundcloud": {"soundcloud.com", "www.soundcloud.com", "m.soundcloud.com",
+                   "on.soundcloud.com", "soundcloud.app.goo.gl"},
+    "Spotify": {"spotify.com", "www.spotify.com", "open.spotify.com", "spotify.link",
+                "spotify.app.link"},
+}
 
-    url_lower = url.lower()
 
-    # 1. YouTube
-    if "youtube.com" in url_lower or "youtu.be" in url_lower:
-        logger.info("✅ Platform Detected: Youtube")
-        return "Youtube"
-
-    # 2. SoundCloud
-    if "soundcloud.com" in url_lower:
-        logger.info("✅ Platform Detected: Soundcloud")
-        return "Soundcloud"
-
-    # 3. Spotify
-    if "spotify" in url_lower:
-        logger.info("✅ Platform Detected: Spotify")
-        return "Spotify"
-
-    logger.warning("❌ Platform Detection Failed: Unsupported URL")
+def detect_platform(url: str) -> str | None:
+    """Match the complete authority before passing a shared URL to a provider."""
+    if not url or re.search(r"[\s\\\x00-\x1f\x7f]", url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https"):
+        return None
+    for name, hosts in PLATFORM_HOSTS.items():
+        if parts.netloc.lower() in hosts:
+            return name
     return None
 
-
-# ---------------------------------------------------------
-# 3. Existing Utility: Spotify Scraper (Bypass DRM)
-# ---------------------------------------------------------
 
 async def fetch_spotify_metadata(url: str) -> Optional[Dict[str, Any]]:
     """
     [비동기 개선] httpx를 사용하여 Spotify HTML 페이지를 비동기적으로 스크래핑합니다.
     """
-    logger.info(f"ℹ️ [Async] Scraping Spotify HTML for: {url}")
+    if detect_platform(url) != "Spotify":
+        return None
 
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
     }
 
     try:
-        # 비동기 클라이언트 생성 (SSL 검증 비활성화는 기존 ctx=ssl.create_default_context()... 설정과 동일)
-        async with httpx.AsyncClient(verify=False, headers=headers) as client:
+        async with httpx.AsyncClient(headers=headers, follow_redirects=False) as client:
             response = await client.get(url, timeout=5.0)
 
             if response.status_code != 200:
@@ -133,50 +118,31 @@ async def fetch_spotify_metadata(url: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-# backend/app/utils.py 내의 extract_youtube_id 함수 수정
-
 def extract_youtube_id(url: str) -> Optional[str]:
-    """
-    [Regex 고도화] 다양한 유튜브 URL 규격에서 11자리 비디오 ID를 정확히 추출합니다.
-    Supports: youtube.com/watch?v=ID, youtu.be/ID, youtube.com/shorts/ID, /live/ID 등 모든 파라미터 우회
-    """
-    if not url:
+    if detect_platform(url) != "Youtube":
         return None
+    parts = urlsplit(url)
+    path = parts.path.strip("/").split("/")
+    if parts.hostname in {"youtu.be", "www.youtu.be"}:
+        video_id = path[0]
+    elif path == ["watch"]:
+        video_id = parse_qs(parts.query).get("v", [""])[0]
+    elif len(path) == 2 and path[0] in {"shorts", "live", "embed", "v", "e"}:
+        video_id = path[1]
+    else:
+        return None
+    return video_id if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) else None
 
-    # 유튜브 ID 추출용 통합 정규식 패턴
-    pattern = r'(?:https?:\/\/)?(?:www\.)?(?:youtube\.com\/(?:[^\/\n\s]+\/\S+\/|(?:v|e(?:mbed)?)\/|\S+\?v=|(?:shorts|live|embed)\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})'
 
-    match = re.search(pattern, url)
-    if match:
-        video_id = match.group(1)
-        logger.info(f"🎯 [YouTube Parser] Successfully extracted Video ID: {video_id}")
-        return video_id
-
-    logger.warning(f"⚠️ [YouTube Parser] Failed to extract Video ID from URL: {url}")
-    return None
-
-# ---------------------------------------------------------
-# 4. Existing Utility: General Metadata Extractor
-# ---------------------------------------------------------
-# ---------------------------------------------------------
-# [Modified] 4. General Metadata Extractor
-# ---------------------------------------------------------
 async def extract_video_metadata(url: str):
-    """
-    [비동기 개선] 각 플랫폼별 메타데이터 추출 함수를 비동기적으로 분기 처리합니다.
-    """
-    logger.info(f"🚀 Starting Async Metadata Extraction for: {url}")
-
-    # STRATEGY 1: Spotify (Custom Scraper - Async)
-    if "spotify" in url.lower():
+    platform = detect_platform(url)
+    if platform == "Spotify":
         return await fetch_spotify_metadata(url)
-
-    # STRATEGY 2: YouTube (Google Data API - Async)
-    if "youtube.com" in url.lower() or "youtu.be" in url.lower():
+    if platform == "Youtube":
         return await fetch_youtube_metadata_api(url)
-
-    # STRATEGY 3: SoundCloud & Others (yt-dlp Fallback - 여전히 동기이므로 루프 스레드 활용)
-    return await asyncio.to_thread(fetch_metadata_with_ytdlp, url)
+    if platform == "Soundcloud":
+        return await asyncio.to_thread(fetch_metadata_with_ytdlp, url)
+    return None
 
 
 async def fetch_youtube_metadata_api(url: str) -> Optional[Dict[str, Any]]:
@@ -195,16 +161,17 @@ async def fetch_youtube_metadata_api(url: str) -> Optional[Dict[str, Any]]:
     params = {
         "part": "snippet,contentDetails",
         "id": video_id,
-        "key": GOOGLE_API_KEY
     }
 
     try:
         # httpx 비동기 클라이언트로 GET 요청 전달
         async with httpx.AsyncClient() as client:
-            response = await client.get(api_url, params=params, timeout=5.0)
+            response = await client.get(
+                api_url, params=params, headers={"X-Goog-Api-Key": GOOGLE_API_KEY}, timeout=5.0
+            )
 
             if response.status_code != 200:
-                logger.error(f"💥 [Google API Error] HTTP Status {response.status_code}: {response.text}")
+                logger.error(f"💥 [Google API Error] HTTP Status {response.status_code}")
                 return None
 
             data = response.json()
@@ -238,11 +205,13 @@ async def fetch_youtube_metadata_api(url: str) -> Optional[Dict[str, Any]]:
         logger.error(f"💥 [Google API Exception] {e}")
         return None
 
+
 def fetch_metadata_with_ytdlp(url: str):
     """
     Legacy yt-dlp method for non-YouTube platforms (e.g. SoundCloud).
     """
-    logger.info(f"ℹ️ Attempting yt-dlp for non-YouTube URL: {url}")
+    if detect_platform(url) != "Soundcloud":
+        return None
 
     cookie_path = get_cookie_path()
 
@@ -251,8 +220,9 @@ def fetch_metadata_with_ytdlp(url: str):
         'no_warnings': True,
         'format': 'bestaudio/best',
         'ignoreerrors': True,
-        'no_playlist': True,
-        'nocheckcertificate': True,
+        'noplaylist': True,
+        'socket_timeout': 5,
+        'retries': 1,
         'cookiefile': cookie_path,
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36',
@@ -295,16 +265,17 @@ async def search_youtube_video(query: str) -> Optional[str]:
         "part": "id,snippet",
         "maxResults": 1,
         "type": "video",
-        "key": GOOGLE_API_KEY
     }
 
     try:
         # httpx 비동기 클라이언트로 GET 요청 전달
         async with httpx.AsyncClient() as client:
-            response = await client.get(api_url, params=params, timeout=5.0)
+            response = await client.get(
+                api_url, params=params, headers={"X-Goog-Api-Key": GOOGLE_API_KEY}, timeout=5.0
+            )
 
             if response.status_code != 200:
-                logger.error(f"💥 [API Search Error] HTTP Status {response.status_code}: {response.text}")
+                logger.error(f"💥 [API Search Error] HTTP Status {response.status_code}")
                 return None
 
             data = response.json()
@@ -326,10 +297,6 @@ async def search_youtube_video(query: str) -> Optional[str]:
         logger.error(f"💥 [Search Error] {e}")
         return None
 
-# ---------------------------------------------------------
-# 6. New Utility: Process Music Addition (Moved from main.py)
-# ---------------------------------------------------------
-# backend/app/utils.py 내의 process_music_addition 함수 부분만 교체 또는 확인
 
 async def process_music_addition(
         room_id: int,
@@ -340,57 +307,37 @@ async def process_music_addition(
         title: str = "Unknown Title",
         artist: str = "Unknown Artist"
 ) -> Optional[models.QueueItem]:
-    """
-    [비동기 안전성 강화] 외부 API 호출의 컨텍스트 블로킹 현상을 완전히 소멸시키고
-    메타데이터 유실 없이 DB 연동을 마칩니다.
-    """
+    """Fetch metadata before opening a write transaction."""
     detected_platform = detect_platform(music_url)
     if not detected_platform:
-        logger.warning(f"⚠️ Unsupported Platform URL: {music_url}")
         return None
 
-    TARGET_PLATFORMS = ["Youtube", "Soundcloud", "Spotify"]
+    if not title or title == "Unknown Title" or title.startswith("Shared by"):
+        metadata = await extract_video_metadata(music_url)
+        if metadata:
+            title = metadata.get("title") or title
+            artist = metadata.get("artist") or artist
+            if not thumbnail_url or thumbnail_url == "null":
+                thumbnail_url = metadata.get("thumbnail_url")
 
-    if detected_platform in TARGET_PLATFORMS:
-        # 제목이 비어있거나 기본 공유 텍스트일 때 메타데이터 수집 가동
-        if title == "Unknown Title" or title.startswith("Shared by") or not title:
-            logger.info(f"🔍 Extracting metadata asynchronously for {detected_platform}...")
-            metadata = await extract_video_metadata(music_url)
-
-            if metadata:
-                title = metadata.get("title", title)
-                artist = metadata.get("artist", artist)
-                if not thumbnail_url or thumbnail_url == "null":
-                    thumbnail_url = metadata.get("thumbnail_url")
-            else:
-                logger.warning(f"⚠️ Metadata extraction returned None for URL: {music_url}")
-
-    # 최종 안전장치: 스크래핑 실패 시 대안 텍스트 보장
-    if not title: title = "Unknown Track"
-    if not artist: artist = "Unknown Artist"
-
+    db_item = models.QueueItem(
+        room_id=room_id,
+        user_id=user_id,
+        title=title or "Unknown Track",
+        artist=artist or "Unknown Artist",
+        music_url=music_url,
+        thumbnail_url=thumbnail_url,
+        platform=detected_platform,
+        is_played=False
+    )
     try:
-        db_item = models.QueueItem(
-            room_id=room_id,
-            user_id=user_id,
-            title=title,
-            artist=artist,
-            music_url=music_url,
-            thumbnail_url=thumbnail_url,
-            platform=detected_platform,
-            is_played=False
-        )
         db.add(db_item)
+        db.flush()
+        # Keep the generated id and timestamp without re-opening a transaction
+        # on the first attribute read after commit.
+        db.expunge(db_item)
         db.commit()
-        db.refresh(db_item)
-        logger.info(f"🎉 Successfully added item to DB: {title} - {artist}")
         return db_item
-    except Exception as e:
+    except Exception:
         db.rollback()
-        logger.error(f"💥 Failed to commit QueueItem to DB: {e}")
-        return None
-
-def shutdown_executor():
-    logger.info("Shutting down ThreadPoolExecutor...")
-    executor.shutdown(wait=True)
-    logger.info("ThreadPoolExecutor shutdown complete.")
+        raise

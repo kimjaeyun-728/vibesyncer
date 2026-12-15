@@ -1,18 +1,20 @@
 # Backend regression tests
 
-From the repository root, with a Python virtual environment activated:
+From the repository root, with a Python virtual environment activated, run
 
 ```sh
 python -m pip install -r backend/requirements-dev.txt
 python -m pytest backend/tests -q
 ```
 
-Tests use an isolated in-memory SQLite database with foreign-key enforcement,
-test JWT credentials, and a stubbed AI welcome response. They do not connect
-to the configured application database or call external AI/music APIs.
+The default suite starts the FastAPI app against an isolated in-memory SQLite database with foreign keys enabled. It overrides the application database URL and API keys and uses test doubles for external services. The concurrent join test requires PostgreSQL and is skipped on SQLite.
 
-Coverage includes populated room deletion, queue ordering when timestamps tie,
-duplicate host nicknames, WebSocket membership checks before initial sync,
-malformed chat payloads, failed welcome transactions, and sync requests.
+## PostgreSQL
 
-Production PostgreSQL and external provider integration are not covered here.
+Set `VIBESYNCER_TEST_POSTGRES_URL` explicitly to a dedicated **local** PostgreSQL test database and repeat the same pytest command. The role must be able to create schemas. The fixture creates a unique schema for each database test and drops only that schema after the test.
+
+```sh
+VIBESYNCER_TEST_POSTGRES_URL=postgresql://localhost/vibesyncer_test python -m pytest backend/tests -q
+```
+
+The suite covers concurrent nickname registration, rollback, removal of participants, WebSocket revocation and sync, chat ordering and payloads, playback ordering, provider routing, mocked AI requests and connection release during external calls. It does not exercise live third-party APIs or a hosted Supabase instance.

@@ -1,8 +1,3 @@
----
-
-### 📄 `backend/README.md`
-
-```markdown
 # 🎵 VibeSyncer Backend
 
 **VibeSyncer** is a real-time collaborative platform where users can share music and chat in synchronized rooms. This repository contains the **FastAPI-based backend server** that powers the real-time features using WebSockets and PostgreSQL (Supabase).
@@ -37,10 +32,7 @@
 
 ## 📂 Project Structure
 
-The project follows a scalable directory structure:
-
-
-```
+```text
 
 backend/
 ├── app/
@@ -65,8 +57,8 @@ backend/
 ### 2. Clone & Setup
 ```bash
 # Clone the repository
-git clone <your-repo-url>
-cd backend
+git clone https://github.com/kimjaeyun-728/vibesyncer.git
+cd vibesyncer/backend
 
 # Create a virtual environment
 python -m venv venv
@@ -84,25 +76,20 @@ pip install -r requirements.txt
 
 ### 3. Environment Configuration
 
-Create a `.env` file in the root directory based on the example:
+Create `backend/.env` from the example while in the backend directory.
 
 ```bash
 cp .env.example .env
 
 ```
 
-Open `.env` and fill in your Supabase credentials:
+Set `DATABASE_URL` to the PostgreSQL connection URL and fill in `SECRET_KEY` with a unique random value. Generate one locally with `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Keep the same key across restarts to preserve existing tokens.
 
-```env
-DATABASE_URL=postgresql://user:password@your-supabase-host:5432/postgres
-SECRET_KEY=your_secret_key
-ENVIRONMENT=development
-
-```
+Set `GEMINI_API_KEY` for VibeBot and `GOOGLE_API_KEY` for YouTube metadata and search. Both are optional. The default `GEMINI_MODEL` is `gemini-3.6-flash` per [Google's model migration guide](https://ai.google.dev/gemini-api/docs/deprecations). Override it with a model that supports text generation and Google Search.
 
 ### 4. Database Setup (Important)
 
-Since we are using **Supabase**, please execute the following SQL in your Supabase SQL Editor to initialize the schema:
+On a new database, startup creates the tables and the VibeBot user. For legacy databases missing room codes, thumbnails or room-scoped nicknames, review the following SQL before applying it.
 
 ```sql
 -- Create Tables implicitly via SQLAlchemy or run manual SQL if needed.
@@ -130,23 +117,23 @@ uvicorn app.main:app --reload
 
 ---
 
-## 📝 API Endpoints Overview
+Run one application worker per deployment. WebSocket connections and playback snapshots live in process memory. Multiple workers require shared state and a way to forward room events between processes.
 
-| Method | Endpoint | Description |
+## HTTP and WebSocket contracts
+
+Use the token returned by room creation or join as `Authorization: Bearer <token>` for protected HTTP calls. The WebSocket handshake uses the same token in the query string. Redact the query string in access logs.
+
+| Method | Endpoint | Access and behavior |
 | --- | --- | --- |
-| **POST** | `/rooms/` | Create a new room & generate room code. |
-| **POST** | `/rooms/join` | Join a room using a room code. |
-| **POST** | `/rooms/leave` | Leave the current room. |
-| **DEL** | `/rooms/{code}` | (Host) Dissolve the room & delete data. |
-| **POST** | `/rooms/{id}/queue` | Add a song to the queue. |
-| **WS** | `/ws/{id}/{uid}` | WebSocket connection for Chat & Updates. |
+| POST | `/rooms/` | Create a room and host token. |
+| POST | `/rooms/join` | Join with a room code and a nickname unique in that room. |
+| GET | `/rooms/{code}`, `/rooms/{code}/host`, `/rooms/{code}/queue_list` | Public by room code. |
+| POST | `/rooms/leave?room_code={code}` | Guest. Closes all sockets for this guest. |
+| DELETE | `/rooms/{code}` | Host. Closes the room and its sockets. |
+| GET | `/rooms/{code}/chats?limit=50` | Active member. Accepts limits from 1 to 100. |
+| POST | `/rooms/{code}/queue` | Active member. Accepts supported YouTube, Spotify and SoundCloud URLs. |
+| PATCH | `/rooms/{code}/queue/{item_id}?is_played=true` | Host. Updates playback status. |
+| POST | `/rooms/{code}/player/next`, `/prev`, `/jump/{item_id}` | Host. Controls playback under the same player path. |
+| WS | `/ws/{code}?token={token}` | Active member. Chat accepts up to 100 characters. Only the host can send playback sync events. |
 
----
-
-## 🤝 Contributing
-
-1. Work on the `feature/init-be` branch.
-2. Commit your changes with clear messages.
-3. Push updates to the remote repository.
-
-```
+See the [test guide](tests/README.md) for SQLite and PostgreSQL checks.
